@@ -1,0 +1,132 @@
+name: Compilar APK Android
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    name: Compilar APK debug
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Verificar y descomprimir proyecto
+        id: project
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          shopt -s nullglob
+          zips=( *.zip )
+
+          if (( ${#zips[@]} == 0 )); then
+            echo "::error::No se encontró ningún archivo .zip en la raíz del repositorio."
+            echo "Sube el ZIP del código fuente Android al repositorio y vuelve a ejecutar."
+            exit 1
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/work"
+          # Si hay varios ZIP en la raíz, se usa el de versión más alta.
+          zip_file="$(printf '%s\n' "${zips[@]}" | sort -V | tail -n 1)"
+          echo "Usando $zip_file"
+          unzip -q -o "$zip_file" -d "$GITHUB_WORKSPACE/work"
+
+          # Busca la raíz real del proyecto, incluso si el ZIP contiene una carpeta superior.
+          project_file=""
+          while IFS= read -r candidate; do
+            project_file="$candidate"
+            break
+          done < <(
+            find "$GITHUB_WORKSPACE/work" -type f \
+              \( -name settings.gradle -o -name settings.gradle.kts \) \
+              -not -path '*/.gradle/*' | sort
+          )
+
+          if [[ -n "$project_file" ]]; then
+            project_dir="$(dirname "$project_file")"
+          else
+            # Algunos proyectos sencillos no tienen settings.gradle.
+            project_file=""
+            while IFS= read -r candidate; do
+              project_file="$candidate"
+              break
+            done < <(
+              find "$GITHUB_WORKSPACE/work" -type f \
+                \( -name build.gradle -o -name build.gradle.kts \) \
+                -not -path '*/.gradle/*' | sort
+            )
+
+            if [[ -z "$project_file" ]]; then
+              echo "::error::El ZIP no contiene un proyecto Gradle de Android."
+              echo "Un instalador .exe de Windows, como gpt4all-installer-win64.zip, no se puede convertir directamente en APK."
+              echo "Necesitas el código fuente de una aplicación Android o un proyecto Android que integre el modelo."
+              exit 1
+            fi
+
+            project_dir="$(dirname "$project_file")"
+          fi
+
+          echo "project_dir=$project_dir" >> "$GITHUB_OUTPUT"
+          echo "Proyecto detectado en: $project_dir"
+
+          if [[ ! -d "$project_dir/app" ]]; then
+            echo "::warning::No se encontró una carpeta app/ en la raíz detectada. Se intentará compilar y Gradle indicará si existe una tarea APK."
+          fi
+
+      - name: Configurar Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Configurar Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Aceptar licencias Android SDK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            echo "::error::No se encontró sdkmanager en $SDKMANAGER"
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+
+      - name: Compilar APK debug
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if [[ -f ./gradlew ]]; then
+            chmod +x ./gradlew
+            ./gradlew --no-daemon --stacktrace assembleDebug
+          else
+            # Sin Gradle Wrapper en el proyecto: se usa Gradle 8.13 instalado por el paso anterior.
+            gradle --no-daemon --stacktrace assembleDebug
+          fi
+
+      - name: Publicar APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mi-Chat-GPT-PRO-apk
+          path: |
+            ${{ steps.project.outputs.project_dir }}/**/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 14
